@@ -1,0 +1,21 @@
+# Datasets (Crucial to avoid pushing massive folders)
+mimic-iii-clinical-database-1.4/
+mimic-iv-3.1/
+
+# Model Weights
+*.pt
+
+# Python Caches
+__pycache__/
+*.pyc
+*.pyo
+
+# IDEs
+.vscode/
+
+# Other environment files
+.env
+
+# Virtual Environment
+venv/
+env/

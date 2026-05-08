@@ -1,0 +1,114 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath, amsfonts, amssymb}
+\usepackage{geometry}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{xcolor}
+
+\geometry{
+  a4paper,
+  left=25mm,
+  right=25mm,
+  top=25mm,
+  bottom=25mm,
+}
+
+\title{\textbf{RealMIP Pipeline Report: MIMIC-IV ICU Mortality Prediction}}
+\author{
+    \textbf{Course:} BM5233 - Accident \& Emergency Informatics \\
+    \textbf{Instructor:} Dr. Nagarajan Ganapathy \\
+    \vspace{0.5cm} \\
+    \textbf{Team Members:} \\
+    Samiksha (BM22BTECH11018) \\
+    Joel
+}
+\date{\vspace{-5ex}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This report outlines the implementation details of the RealMIP pipeline adapted for the MIMIC-IV dataset. The architecture features an end-to-end deep learning approach that simultaneously imputes missing clinical time-series data using a diffusion model (DDPM) and predicts ICU mortality using an LSTM network.
+\end{abstract}
+
+\section{Introduction}
+The \texttt{realmip\_mimic4.py} script encapsulates the entire pipeline described in the RealMIP paper, transitioned to support the MIMIC-IV schema. By training a state-of-the-art Denoising Diffusion Probabilistic Model (DDPM) bounded to an LSTM, the system jointly resolves the challenge of high missingness in continuous ICU vitals and robust risk assessment.
+
+\section{Data Extraction \& Cohort Selection}
+The pipeline strictly uses the MIMIC-IV (\texttt{v3.1}) schema with compressed \texttt{.csv.gz} files dispersed across the \texttt{hosp} and \texttt{icu} modules.
+
+\begin{itemize}
+    \item \textbf{Tables Utilized}: \texttt{admissions}, \texttt{icustays}, \texttt{patients}, and \texttt{chartevents}.
+    \item \textbf{Cohort Filtering}:
+    \begin{itemize}
+        \item Retains exclusively the first ICU stay per admission to prevent data leakage.
+        \item Calculates age dynamically using the anonymized \texttt{anchor\_age} and \texttt{anchor\_year}.
+        \item Filters for adult patients ($\text{Age} \geq 18$).
+        \item Filters for stays with a minimum ICU Length of Stay (LOS) of 4 hours.
+    \end{itemize}
+    \item \textbf{Feature Extraction}: Extracts 8 core physiological features: Heart Rate, Systolic BP, Diastolic BP, Mean BP, Respiratory Rate, SpO$_2$, Temperature, and GCS. Only MetaVision item IDs are used, dropping legacy CareVue systems for strict MIMIC-IV compatibility.
+\end{itemize}
+
+\section{Time-Series Construction \& Preprocessing}
+Extracted raw events are molded into standardized tensors suitable for deep learning.
+
+\begin{itemize}
+    \item \textbf{Sequence Length}: Tracks the first 48 hours of the ICU stay ($T = 48$).
+    \item \textbf{Time Binning}: Continuous measurements are aggregated into discrete 1-hour bins relative to the ICU admission time (\texttt{intime}). Multiple readings falling within the same hour are averaged.
+    \item \textbf{Outlier Removal}: Values are hard-clipped to biologically plausible bounds bounding specific to each feature (e.g., HR bounded to 10–300 bpm).
+    \item \textbf{Missingness Mask}: Missing values are kept as \texttt{NaN} structurally. Simultaneously, the pipeline generates a binary observation mask:
+    \[
+    M_{i,t,f} = 
+    \begin{cases} 
+      1 & \text{if value is observed} \\
+      0 & \text{if value is missing} 
+    \end{cases}
+    \]
+    \item \textbf{Normalization}: Features are standardized (Z-score normalization) relying only on the mean and standard deviation obtained from the non-\texttt{NaN} elements of the training set.
+\end{itemize}
+
+\section{Module 1: Diffusion Imputer (DDPM)}
+The generative module models the multivariate clinical distribution to yield high-fidelity estimates for missing sequence values.
+
+\begin{itemize}
+    \item \textbf{Architecture}: Relies on a lightweight sequence-to-sequence Transformer Backbone mapping inputs to identically shaped noise tensors.
+    \item \textbf{Inputs}: Ingests the corrupted tensor at diffusion step $t$, flanked by the binary observation mask and a broadcasted time-step embedding.
+    \item \textbf{Imputation Strategy}: During generation over 50 steps, the model unconditionally generates values for missing bins ($M_{i,t,f} = 0$), while rigidly conditioning on the immutable ground-truth data where values are observed ($M_{i,t,f} = 1$).
+\end{itemize}
+
+\section{Module 2: Mortality Predictor (LSTM)}
+\begin{itemize}
+    \item \textbf{Architecture}: A multi-layer Bidirectional LSTM (\texttt{HIDDEN\_DIM} = 128, \texttt{N\_LAYERS} = 2).
+    \item \textbf{Fusion Strategy}: The network feeds on the imputed time-series fused via concatenation with the binary missingness mask. The mask acts as a vital auxiliary metadata signal, explicitly instructing the network on data provenance (true vs. imputed).
+    \item \textbf{Attention Mechanism}: Incorporates a temporal attention pooling layer over the sequence length. This compresses the 48-hour output sequence into a localized contextual vector by learning to heavily weight clinically critical hours.
+    \item \textbf{Classifier}: A dense Multi-Layer Perceptron (MLP) mapping the context vector to a single unnormalized logit denoting mortality risk.
+\end{itemize}
+
+\section{Joint Training Procedure}
+The RealMIP architecture distinguishes itself by training the Imputer and the Predictor concurrently.
+
+\subsection{Loss Formulation}
+The total network objective minimizes two losses concurrently:
+\begin{enumerate}
+    \item \textbf{Prediction Loss}: Binary Cross-Entropy (BCE) derived comparing logits against ground truth mortality. This incorporates dynamic positive-class weighting determined by the training prevalence to counter high class imbalances (i.e. mortality frequency).
+    \item \textbf{Diffusion Loss}: Mean Squared Error (MSE) quantifying the reconstruction distance between added Gaussian noise and predicted noise, \textbf{strictly} evaluated over the unobserved elements of the tensor.
+\end{enumerate}
+
+\[
+\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{BCE}} + \lambda \cdot \mathcal{L}_{\text{MSE\_Diffusion}}
+\]
+where $\lambda$ is set to $0.1$.
+
+\section{Evaluation \& Deliverables}
+\begin{itemize}
+    \item \textbf{Training Splits}: 80/10/10 split corresponding to Train, Validation, and Test cohorts, rigorously stratified by the target mortality label.
+    \item \textbf{Metrics}: The pipeline generates evaluations using the canonical discriminative metrics for imbalanced health tasks: \textbf{AUC-ROC} and \textbf{AUC-PR} (Average Precision).
+    \item \textbf{Artifacts}: Post-training, optimal weights evaluated strictly on the Validation set are autonomously exported to \texttt{realmip\_mimic4\_best.pt}.
+\end{itemize}
+
+\end{document}
